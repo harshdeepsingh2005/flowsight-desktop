@@ -38,9 +38,11 @@ public enum IPCMessageType: String, Codable, Sendable {
     case groundTarget = "ground_target"
     case planGuidance = "plan_guidance"
     case agentPlan = "agent_plan"
+    case agentPlanGoal = "agent_plan_goal"
     case agentApprove = "agent_approve"
     case agentCancel = "agent_cancel"
     case agentHistory = "agent_history"
+    case askScreen = "ask_screen"
     case shutdown
 }
 
@@ -350,6 +352,39 @@ public struct AgentActionPayload: Codable, Sendable {
     public init(taskId: String, approve: Bool = true) {
         self.taskId = taskId
         self.approve = approve
+    }
+}
+
+public struct AgentGoalPayload: Codable, Sendable {
+    public let goal: String
+    public let sandboxRoot: String
+
+    enum CodingKeys: String, CodingKey {
+        case goal
+        case sandboxRoot = "sandbox_root"
+    }
+
+    public init(goal: String, sandboxRoot: String) {
+        self.goal = goal
+        self.sandboxRoot = sandboxRoot
+    }
+}
+
+public struct AskScreenPayload: Codable, Sendable {
+    public let question: String
+    public let appName: String
+    public let ocrTexts: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case question
+        case appName = "app_name"
+        case ocrTexts = "ocr_texts"
+    }
+
+    public init(question: String, appName: String, ocrTexts: [String]) {
+        self.question = question
+        self.appName = appName
+        self.ocrTexts = ocrTexts
     }
 }
 

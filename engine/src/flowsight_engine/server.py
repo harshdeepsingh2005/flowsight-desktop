@@ -31,10 +31,11 @@ from .ipc_schema import (
     MessageType,
     PlanGuidancePayload,
 )
+from .planner import plan_sandbox_goal
 from .storage import TaskHistoryStore
 from .temporal import FrameSnapshot, TemporalTimeline
 from .tools import ToolExecutionError, ToolRegistry
-from .vlm import OfflineEvidenceProvider
+from .vlm import OllamaLocalProvider
 
 
 def current_rss_mb() -> float:
@@ -64,7 +65,7 @@ class FlowsightIPCServer:
         self._sessions: dict[str, SupervisedAgentSession] = {}
         self._store = TaskHistoryStore(db_path or Path("/tmp/flowsight-history.sqlite"))
         self._timeline = TemporalTimeline()
-        self._vlm = OfflineEvidenceProvider()
+        self._vlm = OllamaLocalProvider()
 
     async def start(self) -> None:
         self.socket_path.parent.mkdir(parents=True, exist_ok=True)
@@ -272,6 +273,42 @@ class FlowsightIPCServer:
                 session_id=envelope.session_id,
                 status="ok",
                 payload={"steps": steps},
+            )
+
+        if envelope.message_type == MessageType.AGENT_PLAN_GOAL:
+            goal = str(envelope.payload.get("goal", "")).strip()
+            sandbox_str = str(envelope.payload.get("sandbox_root", "")).strip()
+            if not goal or not sandbox_str:
+                return IPCResponse(
+                    request_id=envelope.request_id,
+                    session_id=envelope.session_id,
+                    status="error",
+                    error="missing_goal_or_sandbox_root",
+                )
+            sandbox_root = Path(sandbox_str)
+            sandbox_root.mkdir(parents=True, exist_ok=True)
+            steps = plan_sandbox_goal(goal, sandbox_root)
+            registry = ToolRegistry(sandbox_root=sandbox_root)
+            session = SupervisedAgentSession(goal=goal, registry=registry)
+            try:
+                session.load_plan(steps)
+            except ToolExecutionError as exc:
+                return IPCResponse(
+                    request_id=envelope.request_id,
+                    session_id=envelope.session_id,
+                    status="error",
+                    error=str(exc),
+                )
+            # If the first step is low-risk (no approval needed), execute & verify immediately
+            if session.state.value == "executing":
+                session.step_once()
+            self._sessions[session.task_id] = session
+            self._store.save_task(session.task_id, session.goal, session.state.value, session.steps, session.verifications)
+            return IPCResponse(
+                request_id=envelope.request_id,
+                session_id=envelope.session_id,
+                status="ok",
+                payload=self._session_snapshot(session),
             )
 
         if envelope.message_type == MessageType.AGENT_PLAN:

@@ -33,6 +33,7 @@ class MessageType(str, Enum):
     GROUND_TARGET = "ground_target"
     PLAN_GUIDANCE = "plan_guidance"
     AGENT_PLAN = "agent_plan"
+    AGENT_PLAN_GOAL = "agent_plan_goal"
     AGENT_APPROVE = "agent_approve"
     AGENT_CANCEL = "agent_cancel"
     AGENT_HISTORY = "agent_history"

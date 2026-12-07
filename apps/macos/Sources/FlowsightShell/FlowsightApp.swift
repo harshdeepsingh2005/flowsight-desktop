@@ -42,6 +42,8 @@ final class FlowsightViewModel: ObservableObject {
     @Published var ambiguousLabels: [String] = []
     @Published var pendingApproval: PendingApproval?
     @Published var sandboxPath: String = "/tmp/flowsight-sandbox"
+    @Published var answerText: String = ""
+    @Published var answerMeta: String = ""
 
     private let engineManager = EngineProcessManager()
     private let overlay = HighlightOverlayController()
@@ -351,30 +353,85 @@ final class FlowsightViewModel: ObservableObject {
         statusMessage = "Overlay cleared."
     }
 
+    func askScreen() async {
+        let question = queryText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !question.isEmpty else {
+            statusMessage = "Enter a question about your screen."
+            return
+        }
+        hasAXPermission = AccessibilityService.isTrusted()
+
+        state = .capturing
+        answerText = ""
+        answerMeta = ""
+        statusMessage = "Capturing + analyzing screen text..."
+        startEngineIfNeeded()
+
+        do {
+            let captured = try await ScreenCaptureService.captureMainDisplay()
+            let frame = captured.payload
+            let ocrBoxes = VisionOCRService.recognizeText(
+                in: captured.cgImage,
+                frameId: frame.frameId,
+                timestamp: frame.capturedAt
+            )
+            let payload = AskScreenPayload(
+                question: question,
+                appName: frame.appName,
+                ocrTexts: ocrBoxes.map(\.text)
+            )
+            let client = UnixSocketClient(socketPath: engineManager.socketPath)
+            let resp = try client.send(
+                IPCEnvelope(
+                    sessionId: engineManager.sessionId,
+                    messageType: .askScreen,
+                    authToken: engineManager.authToken,
+                    payload: payload
+                )
+            )
+            if resp.status == "ok" {
+                if case .string(let ans) = resp.payload["answer"] {
+                    answerText = ans
+                }
+                let provider: String = {
+                    if case .string(let p) = resp.payload["provider"] { return p }
+                    return "local"
+                }()
+                let uncertain: Bool = {
+                    if case .bool(let u) = resp.payload["uncertain"] { return u }
+                    return false
+                }()
+                answerMeta = "Provider: \(provider) | Uncertain: \(uncertain ? "Yes" : "No")"
+                state = .idle
+                statusMessage = "Answered from \(frame.appName) (\(ocrBoxes.count) OCR items)."
+                lastMetrics = "OCR: \(ocrBoxes.count) boxes"
+                appLog.info("AskScreen ok: provider=\(provider, privacy: .public) ocr=\(ocrBoxes.count, privacy: .public)")
+            } else {
+                state = .error
+                statusMessage = "AskScreen error: \(resp.error ?? "unknown")"
+            }
+        } catch {
+            state = .error
+            statusMessage = error.localizedDescription
+        }
+    }
+
     func startAgentTask() {
         let goal = queryText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !goal.isEmpty else {
-            statusMessage = "Enter a bounded sandbox folder name or goal."
+            statusMessage = "Enter a sandbox task (e.g., 'organize files', 'create folder Docs', 'rename a.txt to b.txt')."
             return
         }
         startEngineIfNeeded()
         try? FileManager.default.createDirectory(atPath: sandboxPath, withIntermediateDirectories: true)
 
-        let folderName = goal.replacingOccurrences(of: "/", with: "_")
-        let step = AgentStepRequest(
-            description: "Create folder '\(folderName)' in sandbox",
-            toolName: "create_folder",
-            arguments: ["path": folderName],
-            preconditions: "Sandbox directory exists",
-            expectedOutcome: "Folder '\(folderName)' exists in \(sandboxPath)"
-        )
-        let payload = AgentPlanPayload(goal: goal, sandboxRoot: sandboxPath, steps: [step])
+        let payload = AgentGoalPayload(goal: goal, sandboxRoot: sandboxPath)
         let client = UnixSocketClient(socketPath: engineManager.socketPath)
         do {
             let resp = try client.send(
                 IPCEnvelope(
                     sessionId: engineManager.sessionId,
-                    messageType: .agentPlan,
+                    messageType: .agentPlanGoal,
                     authToken: engineManager.authToken,
                     payload: payload
                 )
@@ -479,7 +536,7 @@ struct FlowsightControlsView: View {
                 .frame(width: 210)
             }
 
-            TextField(vm.mode == .agent ? "Sandbox folder name or bounded task..." : "Locate UI element or enter goal...", text: $vm.queryText)
+            TextField(vm.mode == .agent ? "e.g. organize files, create folder Docs, rename a.txt to b.txt" : "Ask about screen or locate UI element...", text: $vm.queryText)
                 .textFieldStyle(.roundedBorder)
 
             Text(vm.statusMessage)
@@ -490,6 +547,20 @@ struct FlowsightControlsView: View {
             Text("\(vm.lastMetrics) | AX: \(vm.hasAXPermission ? "Trusted" : "Off")")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+
+            if !vm.answerText.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(vm.answerText)
+                        .font(.caption)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text(vm.answerMeta)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(8)
+                .background(Color.blue.opacity(0.10))
+                .cornerRadius(6)
+            }
 
             if let pending = vm.pendingApproval {
                 VStack(alignment: .leading, spacing: 6) {
@@ -545,23 +616,30 @@ struct FlowsightControlsView: View {
             }
 
             HStack(spacing: 8) {
-                Button(vm.mode == .agent ? "Plan Agent Task" : (vm.mode == .guided ? "Guide Me" : "Find & Highlight")) {
-                    if vm.mode == .agent {
-                        vm.startAgentTask()
-                    } else {
-                        Task {
-                            if vm.mode == .guided {
-                                await vm.planGuidance()
-                            } else {
-                                await vm.findAndHighlight()
-                            }
+                if vm.mode == .companion {
+                    Button("Ask Screen") {
+                        Task { await vm.askScreen() }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!vm.hasScreenPermission || vm.state == .capturing)
+
+                    Button("Highlight") {
+                        Task { await vm.findAndHighlight() }
+                    }
+                    .disabled(!vm.hasScreenPermission || vm.state == .capturing)
+                } else {
+                    Button(vm.mode == .agent ? "Plan Agent Task" : "Guide Me") {
+                        if vm.mode == .agent {
+                            vm.startAgentTask()
+                        } else {
+                            Task { await vm.planGuidance() }
                         }
                     }
+                    .buttonStyle(.borderedProminent)
+                    .disabled((vm.mode != .agent && !vm.hasScreenPermission) || vm.state == .capturing)
                 }
-                .buttonStyle(.borderedProminent)
-                .disabled((vm.mode != .agent && !vm.hasScreenPermission) || vm.state == .capturing)
 
-                Button("Clear Overlay") {
+                Button("Clear") {
                     vm.clearOverlay()
                 }
 
