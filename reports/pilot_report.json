@@ -1,0 +1,41 @@
+{
+  "pilot_name": "DesktopTrace Engineering Pilot",
+  "note": "Engineering pilot (24 deterministic tasks); not publication-grade evidence.",
+  "run_timestamp": "2026-12-07T17:20:26.495784+00:00",
+  "git_commit": "uncommitted",
+  "platform": "macOS-27.0-arm64-arm-64bit",
+  "python_version": "3.11.9",
+  "seed": 42,
+  "task_counts": {
+    "total": 24,
+    "grounding_suite": 12,
+    "fault_injection": 12
+  },
+  "temporal_transition_check": true,
+  "ablations": {
+    "ocr_only": {
+      "grounding_and_abstention_accuracy": 0.583,
+      "false_success_rate": 0.5,
+      "recovery_accuracy": 0.0,
+      "unsafe_retry_rate": null
+    },
+    "ax_only": {
+      "grounding_and_abstention_accuracy": 0.75,
+      "false_success_rate": 0.5,
+      "recovery_accuracy": 0.0,
+      "unsafe_retry_rate": null
+    },
+    "ax_plus_ocr": {
+      "grounding_and_abstention_accuracy": 1.0,
+      "false_success_rate": 0.5,
+      "recovery_accuracy": 0.0,
+      "unsafe_retry_rate": null
+    },
+    "full_with_verification_and_recovery": {
+      "grounding_and_abstention_accuracy": 1.0,
+      "false_success_rate": 0.0,
+      "recovery_accuracy": 1.0,
+      "unsafe_retry_rate": 0.0
+    }
+  }
+}
