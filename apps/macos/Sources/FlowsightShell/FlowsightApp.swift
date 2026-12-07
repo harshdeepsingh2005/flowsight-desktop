@@ -44,6 +44,9 @@ final class FlowsightViewModel: ObservableObject {
     @Published var sandboxPath: String = "/tmp/flowsight-sandbox"
     @Published var answerText: String = ""
     @Published var answerMeta: String = ""
+    @Published var observedContext: String = "No screen captured yet"
+    @Published var modelStatus: String = "Local-only (Ollama/Offline)"
+    @Published var taskProgress: String = ""
 
     private let engineManager = EngineProcessManager()
     private let overlay = HighlightOverlayController()
@@ -157,6 +160,7 @@ final class FlowsightViewModel: ObservableObject {
         do {
             let captured = try await ScreenCaptureService.captureMainDisplay()
             let frame = captured.payload
+            observedContext = "\(frame.appName)\(frame.windowTitle.isEmpty ? "" : " — \(frame.windowTitle)")"
             let client = UnixSocketClient(socketPath: engineManager.socketPath)
             let env = IPCEnvelope(
                 sessionId: engineManager.sessionId,
@@ -370,17 +374,38 @@ final class FlowsightViewModel: ObservableObject {
         do {
             let captured = try await ScreenCaptureService.captureMainDisplay()
             let frame = captured.payload
+            observedContext = "\(frame.appName)\(frame.windowTitle.isEmpty ? "" : " — \(frame.windowTitle)")"
+            let client = UnixSocketClient(socketPath: engineManager.socketPath)
+
+            // 1. Send real screenshot frame to transient in-memory FrameStore
+            let capResp = try client.send(
+                IPCEnvelope(
+                    sessionId: engineManager.sessionId,
+                    messageType: .captureFrame,
+                    authToken: engineManager.authToken,
+                    payload: frame
+                )
+            )
+            guard capResp.status == "ok" else {
+                state = .error
+                statusMessage = "Frame capture rejected: \(capResp.error ?? "unknown")"
+                return
+            }
+
+            // 2. Extract OCR + AX and invoke ask_screen referencing frame_id
             let ocrBoxes = VisionOCRService.recognizeText(
                 in: captured.cgImage,
                 frameId: frame.frameId,
                 timestamp: frame.capturedAt
             )
+            let axElements = AccessibilityService.frontmostElements()
             let payload = AskScreenPayload(
                 question: question,
                 appName: frame.appName,
-                ocrTexts: ocrBoxes.map(\.text)
+                frameId: frame.frameId,
+                ocrTexts: ocrBoxes.map(\.text),
+                axLabels: axElements.map(\.title).filter { !$0.isEmpty }
             )
-            let client = UnixSocketClient(socketPath: engineManager.socketPath)
             let resp = try client.send(
                 IPCEnvelope(
                     sessionId: engineManager.sessionId,
@@ -397,15 +422,24 @@ final class FlowsightViewModel: ObservableObject {
                     if case .string(let p) = resp.payload["provider"] { return p }
                     return "local"
                 }()
+                let modeStr: String = {
+                    if case .string(let m) = resp.payload["grounding_mode"] { return m }
+                    return "ocr_grounded"
+                }()
+                let analyzed: Bool = {
+                    if case .bool(let a) = resp.payload["image_analyzed"] { return a }
+                    return false
+                }()
                 let uncertain: Bool = {
                     if case .bool(let u) = resp.payload["uncertain"] { return u }
                     return false
                 }()
-                answerMeta = "Provider: \(provider) | Uncertain: \(uncertain ? "Yes" : "No")"
+                answerMeta = "Mode: \(modeStr) | Image Analyzed: \(analyzed ? "Yes" : "No") | Provider: \(provider) | Uncertain: \(uncertain ? "Yes" : "No")"
+                modelStatus = analyzed ? "Local VLM (image analyzed)" : "Local Offline OCR/AX fallback"
                 state = .idle
-                statusMessage = "Answered from \(frame.appName) (\(ocrBoxes.count) OCR items)."
-                lastMetrics = "OCR: \(ocrBoxes.count) boxes"
-                appLog.info("AskScreen ok: provider=\(provider, privacy: .public) ocr=\(ocrBoxes.count, privacy: .public)")
+                statusMessage = "Answered from \(frame.appName) (\(ocrBoxes.count) OCR, \(axElements.count) AX)."
+                lastMetrics = "OCR: \(ocrBoxes.count) | AX: \(axElements.count)"
+                appLog.info("AskScreen ok: mode=\(modeStr, privacy: .public) image_analyzed=\(analyzed, privacy: .public) ocr=\(ocrBoxes.count, privacy: .public)")
             } else {
                 state = .error
                 statusMessage = "AskScreen error: \(resp.error ?? "unknown")"
@@ -544,8 +578,12 @@ struct FlowsightControlsView: View {
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
-            Text("\(vm.lastMetrics) | AX: \(vm.hasAXPermission ? "Trusted" : "Off")")
+            Text("\(vm.lastMetrics) | Screen: \(vm.hasScreenPermission ? "On" : "Off") | AX: \(vm.hasAXPermission ? "Trusted" : "Off")")
                 .font(.caption)
+                .foregroundStyle(.secondary)
+
+            Text("Observed: \(vm.observedContext) | Model: \(vm.modelStatus)")
+                .font(.caption2)
                 .foregroundStyle(.secondary)
 
             if !vm.answerText.isEmpty {

@@ -12,7 +12,16 @@ public enum AccessibilityService {
         guard isTrusted(), let app = NSWorkspace.shared.frontmostApplication else {
             return []
         }
-        let root = AXUIElementCreateApplication(app.processIdentifier)
+        let appRoot = AXUIElementCreateApplication(app.processIdentifier)
+        // Prefer focused window scoping when available
+        var focusedWinRef: CFTypeRef?
+        let root: AXUIElement = {
+            if AXUIElementCopyAttributeValue(appRoot, kAXFocusedWindowAttribute as CFString, &focusedWinRef) == .success,
+               let win = focusedWinRef {
+                return (win as! AXUIElement)
+            }
+            return appRoot
+        }()
         var results: [AXElementDTO] = []
         var counter = 0
 

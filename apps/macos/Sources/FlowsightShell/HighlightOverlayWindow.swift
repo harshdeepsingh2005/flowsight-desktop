@@ -10,15 +10,14 @@ public final class HighlightOverlayController {
 
     public func show(bounds: Bounds, label: String) {
         clear()
-        guard let screen = NSScreen.main else { return }
+        // Global AX/display_points use top-left of primary screen (NSScreen.screens.first) as origin (0,0)
+        guard let primaryScreen = NSScreen.screens.first ?? NSScreen.main else { return }
 
-        // Top-left display_points -> AppKit bottom-left screen coordinates
-        let screenHeight = screen.frame.height
-        let screenOriginY = screen.frame.origin.y
+        let primaryHeight = primaryScreen.frame.height
         let pad: Double = 6.0
         let rect = NSRect(
             x: bounds.x - pad,
-            y: screenOriginY + (screenHeight - (bounds.y + bounds.height)) - pad,
+            y: primaryHeight - (bounds.y + bounds.height) - pad,
             width: bounds.width + pad * 2,
             height: bounds.height + pad * 2
         )

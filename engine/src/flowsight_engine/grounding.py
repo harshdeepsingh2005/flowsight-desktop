@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from difflib import SequenceMatcher
 
+from .coordinates import bounds_drift_distance, to_display_points
 from .ipc_schema import (
     AXElement,
     Bounds,
@@ -18,35 +19,6 @@ from .ipc_schema import (
 
 MIN_CONFIDENCE_THRESHOLD = 0.45
 AMBIGUITY_MARGIN = 0.10
-
-
-def to_display_points(
-    bounds: Bounds,
-    display_scale: float,
-    origin_x: float = 0.0,
-    origin_y: float = 0.0,
-) -> Bounds:
-    """Convert screenshot_pixels or display_points into display_points."""
-    if bounds.coordinate_space in (
-        CoordinateSpace.DISPLAY_POINTS,
-        CoordinateSpace.ACCESSIBILITY_COORDINATES,
-    ):
-        return Bounds(
-            x=bounds.x,
-            y=bounds.y,
-            width=bounds.width,
-            height=bounds.height,
-            coordinate_space=CoordinateSpace.DISPLAY_POINTS,
-        )
-    if bounds.coordinate_space == CoordinateSpace.SCREENSHOT_PIXELS:
-        return Bounds(
-            x=origin_x + (bounds.x / display_scale),
-            y=origin_y + (bounds.y / display_scale),
-            width=bounds.width / display_scale,
-            height=bounds.height / display_scale,
-            coordinate_space=CoordinateSpace.DISPLAY_POINTS,
-        )
-    raise ValueError(f"Unsupported coordinate space for display transform: {bounds.coordinate_space}")
 
 
 def _text_similarity(query: str, text: str) -> float:
@@ -186,6 +158,50 @@ def ground_target(
         "selected": top_candidates[0].model_dump(mode="json"),
         "candidates": [c.model_dump(mode="json") for c in top_candidates],
         "reason": "Grounded target from current AX/OCR evidence.",
+    }
+
+
+def validate_target_before_action(
+    *,
+    prior_candidate: TargetCandidate,
+    fresh_observation: GroundTargetPayload,
+    expected_app: str,
+    expected_window_title: str = "",
+    max_drift_points: float = 12.0,
+    now: datetime | None = None,
+) -> dict:
+    """Re-validate target existence, app/window focus, freshness, and position stability before acting."""
+    if fresh_observation.app_name != expected_app:
+        return {
+            "valid": False,
+            "reason": f"wrong_focus: expected app '{expected_app}', observed '{fresh_observation.app_name}'.",
+        }
+    if expected_window_title and fresh_observation.window_title and fresh_observation.window_title != expected_window_title:
+        return {
+            "valid": False,
+            "reason": f"wrong_window: expected '{expected_window_title}', observed '{fresh_observation.window_title}'.",
+        }
+
+    regrounded = ground_target(fresh_observation, now=now)
+    if regrounded["status"] != "clear" or not regrounded.get("selected"):
+        return {
+            "valid": False,
+            "reason": f"target_not_clear: {regrounded['status']} — {regrounded.get('reason', '')}",
+        }
+
+    fresh_cand = TargetCandidate.model_validate(regrounded["selected"])
+    drift = bounds_drift_distance(prior_candidate.bounds, fresh_cand.bounds)
+    if drift > max_drift_points:
+        return {
+            "valid": False,
+            "reason": f"target_moved: drifted {drift:.1f}pt (max {max_drift_points:.1f}pt).",
+            "fresh_candidate": fresh_cand.model_dump(mode="json"),
+        }
+
+    return {
+        "valid": True,
+        "reason": "Target verified fresh, focused, and stable.",
+        "fresh_candidate": fresh_cand.model_dump(mode="json"),
     }
 
 

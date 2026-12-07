@@ -1,53 +1,59 @@
-"""Supervised agent state machine, plan validation, approval policy, and post-action verification."""
+"""Closed-loop supervised agent state machine with temporal before/after verification."""
 
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 from pydantic import BaseModel, Field
 
-from .tools import RiskTier, ToolExecutionError, ToolRegistry, resolve_sandboxed_path
+from .temporal import FrameSnapshot, TemporalTimeline
+from .tools import RiskTier, ToolExecutionError, ToolRegistry
+from .verifier import TaskReport, VerificationResult, verify_filesystem_outcome
 
 
 class AgentState(str, Enum):
+    CREATED = "created"
     IDLE = "idle"
     INTERPRETING = "interpreting"
+    OBSERVING = "observing"
     PLANNING = "planning"
     AWAITING_APPROVAL = "awaiting_approval"
     EXECUTING = "executing"
-    OBSERVING = "observing"
     VERIFYING = "verifying"
     RECOVERING = "recovering"
     PAUSED = "paused"
     COMPLETED = "completed"
     FAILED = "failed"
     CANCELLED = "cancelled"
+    UNCERTAIN = "uncertain"
 
 
 ALLOWED_TRANSITIONS: dict[AgentState, set[AgentState]] = {
-    AgentState.IDLE: {AgentState.INTERPRETING, AgentState.CANCELLED},
-    AgentState.INTERPRETING: {AgentState.PLANNING, AgentState.FAILED, AgentState.CANCELLED},
+    AgentState.CREATED: {AgentState.IDLE, AgentState.OBSERVING, AgentState.INTERPRETING, AgentState.CANCELLED},
+    AgentState.IDLE: {AgentState.INTERPRETING, AgentState.OBSERVING, AgentState.CANCELLED},
+    AgentState.INTERPRETING: {AgentState.OBSERVING, AgentState.PLANNING, AgentState.FAILED, AgentState.CANCELLED},
+    AgentState.OBSERVING: {AgentState.PLANNING, AgentState.VERIFYING, AgentState.FAILED, AgentState.CANCELLED},
     AgentState.PLANNING: {AgentState.AWAITING_APPROVAL, AgentState.EXECUTING, AgentState.FAILED, AgentState.CANCELLED},
     AgentState.AWAITING_APPROVAL: {AgentState.EXECUTING, AgentState.PAUSED, AgentState.CANCELLED, AgentState.FAILED},
-    AgentState.EXECUTING: {AgentState.OBSERVING, AgentState.FAILED, AgentState.CANCELLED},
-    AgentState.OBSERVING: {AgentState.VERIFYING, AgentState.FAILED, AgentState.CANCELLED},
+    AgentState.EXECUTING: {AgentState.OBSERVING, AgentState.VERIFYING, AgentState.FAILED, AgentState.CANCELLED},
     AgentState.VERIFYING: {
         AgentState.EXECUTING,
         AgentState.AWAITING_APPROVAL,
         AgentState.RECOVERING,
         AgentState.COMPLETED,
         AgentState.FAILED,
+        AgentState.UNCERTAIN,
         AgentState.CANCELLED,
     },
-    AgentState.RECOVERING: {AgentState.AWAITING_APPROVAL, AgentState.EXECUTING, AgentState.FAILED, AgentState.CANCELLED},
+    AgentState.RECOVERING: {AgentState.AWAITING_APPROVAL, AgentState.EXECUTING, AgentState.FAILED, AgentState.UNCERTAIN, AgentState.CANCELLED},
     AgentState.PAUSED: {AgentState.AWAITING_APPROVAL, AgentState.PLANNING, AgentState.CANCELLED},
     AgentState.COMPLETED: {AgentState.IDLE},
     AgentState.FAILED: {AgentState.IDLE},
     AgentState.CANCELLED: {AgentState.IDLE},
+    AgentState.UNCERTAIN: {AgentState.IDLE},
 }
 
 
@@ -68,63 +74,31 @@ class AgentStep(BaseModel):
     idempotent: bool = False
 
 
-class VerificationResult(BaseModel):
-    step_id: str
-    status: Literal["pass", "fail", "uncertain", "not_verifiable"]
-    evidence_summary: str
-    checked_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
-
-
 def verify_step_outcome(step: AgentStep, sandbox_root: Path) -> VerificationResult:
-    """Verify actual filesystem state after a tool execution (never trust tool return alone)."""
-    try:
-        if step.tool_name == "create_folder":
-            target = resolve_sandboxed_path(str(step.arguments["path"]), sandbox_root)
-            if target.is_dir():
-                return VerificationResult(step_id=step.step_id, status="pass", evidence_summary=f"Directory exists: {target.name}")
-            return VerificationResult(step_id=step.step_id, status="fail", evidence_summary=f"Directory missing: {target.name}")
-
-        if step.tool_name in ("move_file", "rename_file"):
-            src = resolve_sandboxed_path(str(step.arguments["source"]), sandbox_root)
-            dst = resolve_sandboxed_path(str(step.arguments["destination"]), sandbox_root)
-            if dst.exists() and not src.exists():
-                return VerificationResult(step_id=step.step_id, status="pass", evidence_summary=f"Moved to {dst.name}; source removed.")
-            return VerificationResult(step_id=step.step_id, status="fail", evidence_summary=f"Expected move state not observed (src_exists={src.exists()}, dst_exists={dst.exists()}).")
-
-        if step.tool_name == "delete_file":
-            target = resolve_sandboxed_path(str(step.arguments["path"]), sandbox_root)
-            if not target.exists():
-                return VerificationResult(step_id=step.step_id, status="pass", evidence_summary=f"Confirmed deleted: {target.name}")
-            return VerificationResult(step_id=step.step_id, status="fail", evidence_summary=f"File still exists: {target.name}")
-
-        if step.tool_name in ("list_selected_directory", "read_selected_file"):
-            target = resolve_sandboxed_path(str(step.arguments.get("path", ".")), sandbox_root)
-            if target.exists():
-                return VerificationResult(step_id=step.step_id, status="pass", evidence_summary=f"Read-only target verified: {target.name}")
-            return VerificationResult(step_id=step.step_id, status="fail", evidence_summary=f"Target missing: {target.name}")
-
-        return VerificationResult(step_id=step.step_id, status="not_verifiable", evidence_summary="No verifier defined for tool.")
-    except Exception as exc:
-        return VerificationResult(step_id=step.step_id, status="uncertain", evidence_summary=f"Verification error: {exc}")
+    return verify_filesystem_outcome(step.step_id, step.tool_name, step.arguments, sandbox_root)
 
 
 class SupervisedAgentSession:
-    """Bounded, approval-gated, verifiable agent runner."""
+    """Bounded, approval-gated, closed-loop verifiable agent runner."""
 
     def __init__(
         self,
         goal: str,
         registry: ToolRegistry,
         max_steps: int = 10,
+        timeline: TemporalTimeline | None = None,
     ) -> None:
         self.task_id = str(uuid.uuid4())
         self.goal = goal
         self.registry = registry
         self.max_steps = max_steps
+        self.timeline = timeline or TemporalTimeline()
         self.state = AgentState.IDLE
         self.steps: list[AgentStep] = []
         self.current_index = 0
         self.verifications: list[VerificationResult] = []
+        self.failed_steps: list[str] = []
+        self.recovery_attempts = 0
         self.error: str | None = None
 
     def transition(self, next_state: AgentState) -> None:
@@ -171,18 +145,23 @@ class SupervisedAgentSession:
         self.transition(AgentState.EXECUTING)
 
     def pause(self) -> None:
-        if self.state in (AgentState.AWAITING_APPROVAL,):
+        if self.state == AgentState.AWAITING_APPROVAL:
             self.transition(AgentState.PAUSED)
 
     def cancel(self) -> None:
-        if self.state not in (AgentState.COMPLETED, AgentState.FAILED, AgentState.CANCELLED):
+        if self.state not in (AgentState.COMPLETED, AgentState.FAILED, AgentState.CANCELLED, AgentState.UNCERTAIN):
             self.transition(AgentState.CANCELLED)
 
-    def step_once(self) -> VerificationResult | None:
+    def step_once(self, after_snapshot: FrameSnapshot | None = None) -> VerificationResult | None:
         """Execute at most one approved/low-risk step and verify its outcome."""
-        if self.state in (AgentState.CANCELLED, AgentState.PAUSED, AgentState.COMPLETED, AgentState.FAILED):
-            return None
-        if self.state == AgentState.AWAITING_APPROVAL:
+        if self.state in (
+            AgentState.CANCELLED,
+            AgentState.PAUSED,
+            AgentState.COMPLETED,
+            AgentState.FAILED,
+            AgentState.UNCERTAIN,
+            AgentState.AWAITING_APPROVAL,
+        ):
             return None
 
         step = self.steps[self.current_index]
@@ -193,11 +172,19 @@ class SupervisedAgentSession:
         try:
             _ = self.registry.execute(step.tool_name, step.arguments)
             self.transition(AgentState.OBSERVING)
+            if after_snapshot is not None:
+                self.timeline.record(after_snapshot)
             self.transition(AgentState.VERIFYING)
             ver = verify_step_outcome(step, self.registry.sandbox_root)
             self.verifications.append(ver)
+            if ver.status == "uncertain":
+                self.error = f"Verification uncertain: {ver.evidence_summary}"
+                self.failed_steps.append(step.step_id)
+                self.transition(AgentState.UNCERTAIN)
+                return ver
             if ver.status != "pass":
                 self.error = f"Verification {ver.status}: {ver.evidence_summary}"
+                self.failed_steps.append(step.step_id)
                 self.transition(AgentState.FAILED)
                 return ver
 
@@ -213,9 +200,33 @@ class SupervisedAgentSession:
             return ver
         except Exception as exc:
             self.error = str(exc)
+            self.failed_steps.append(step.step_id)
             self.transition(AgentState.FAILED)
             return VerificationResult(
                 step_id=step.step_id,
                 status="fail",
                 evidence_summary=f"Execution error: {exc}",
             )
+
+    def build_report(self) -> TaskReport:
+        if self.state == AgentState.COMPLETED:
+            final = "completed"
+        elif self.state == AgentState.CANCELLED:
+            final = "cancelled"
+        elif self.state == AgentState.UNCERTAIN:
+            final = "uncertain"
+        elif self.verifications and self.failed_steps:
+            final = "partial_success"
+        else:
+            final = "failed"
+
+        return TaskReport(
+            task_id=self.task_id,
+            objective=self.goal,
+            planned_count=len(self.steps),
+            executed_count=len(self.verifications),
+            verifications=self.verifications,
+            failed_steps=self.failed_steps,
+            recovery_attempts=self.recovery_attempts,
+            final_status=final,
+        )

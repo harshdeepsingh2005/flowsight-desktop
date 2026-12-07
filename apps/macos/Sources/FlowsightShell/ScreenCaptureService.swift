@@ -56,18 +56,55 @@ public enum ScreenCaptureService {
         } catch {
             throw CaptureError.permissionDenied
         }
-        guard let display = content.displays.first else {
-            throw CaptureError.noDisplayFound
-        }
 
         let frontApp = NSWorkspace.shared.frontmostApplication
         let appName = frontApp?.localizedName ?? "Unknown"
+        let frontPid = frontApp?.processIdentifier
+
+        // Identify the active on-screen window for the frontmost app
+        let activeWindow = content.windows.first { win in
+            win.isOnScreen &&
+            win.owningApplication?.processID == frontPid &&
+            win.frame.width > 50 &&
+            win.frame.height > 50
+        }
+
+        // Select the display containing (or overlapping most with) the active window
+        let selectedDisplay: SCDisplay? = {
+            if let winFrame = activeWindow?.frame {
+                let best = content.displays.max { a, b in
+                    let ia = a.frame.intersection(winFrame)
+                    let ib = b.frame.intersection(winFrame)
+                    let areaA = ia.isNull ? 0 : ia.width * ia.height
+                    let areaB = ib.isNull ? 0 : ib.width * ib.height
+                    return areaA < areaB
+                }
+                if let best, !best.frame.intersection(winFrame).isNull {
+                    return best
+                }
+            }
+            return content.displays.first
+        }()
+
+        guard let display = selectedDisplay else {
+            throw CaptureError.noDisplayFound
+        }
+
+        // Match NSScreen backing scale factor for the selected display
+        let screenScale: Double = {
+            for screen in NSScreen.screens {
+                if let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber,
+                   num.uint32Value == display.displayID {
+                    return Double(screen.backingScaleFactor)
+                }
+            }
+            return Double(NSScreen.main?.backingScaleFactor ?? 2.0)
+        }()
 
         let filter = SCContentFilter(display: display, excludingWindows: [])
-        let scale = Int(NSScreen.main?.backingScaleFactor ?? 2.0)
         let config = SCStreamConfiguration()
-        config.width = display.width * scale
-        config.height = display.height * scale
+        config.width = Int(Double(display.width) * screenScale)
+        config.height = Int(Double(display.height) * screenScale)
         config.showsCursor = true
 
         let cgImage = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
@@ -87,12 +124,12 @@ public enum ScreenCaptureService {
         let payload = CaptureFramePayload(
             frameId: UUID().uuidString,
             appName: appName,
-            windowTitle: "",
-            windowId: nil,
+            windowTitle: activeWindow?.title ?? "",
+            windowId: activeWindow.map { Int($0.windowID) },
             displayId: Int(display.displayID),
             pixelWidth: cgImage.width,
             pixelHeight: cgImage.height,
-            displayScale: Double(scale),
+            displayScale: screenScale,
             bounds: bounds,
             capturedAt: ISO8601DateFormatter().string(from: Date()),
             imageFormat: "png",

@@ -373,18 +373,120 @@ public struct AgentGoalPayload: Codable, Sendable {
 public struct AskScreenPayload: Codable, Sendable {
     public let question: String
     public let appName: String
+    public let frameId: String?
     public let ocrTexts: [String]
+    public let axLabels: [String]
 
     enum CodingKeys: String, CodingKey {
         case question
         case appName = "app_name"
+        case frameId = "frame_id"
         case ocrTexts = "ocr_texts"
+        case axLabels = "ax_labels"
     }
 
-    public init(question: String, appName: String, ocrTexts: [String]) {
+    public init(question: String, appName: String, frameId: String? = nil, ocrTexts: [String], axLabels: [String] = []) {
         self.question = question
         self.appName = appName
+        self.frameId = frameId
         self.ocrTexts = ocrTexts
+        self.axLabels = axLabels
+    }
+}
+
+public enum NativeActionType: String, Codable, Sendable {
+    case click
+    case doubleClick = "double_click"
+    case rightClick = "right_click"
+    case typeText = "type_text"
+    case pressKey = "press_key"
+    case shortcut
+    case scroll
+    case focusWindow = "focus_window"
+    case waitForTransition = "wait_for_transition"
+}
+
+public struct NativePoint: Codable, Sendable, Equatable {
+    public let x: Double
+    public let y: Double
+    public let coordinateSpace: CoordinateSpace
+
+    enum CodingKeys: String, CodingKey {
+        case x, y
+        case coordinateSpace = "coordinate_space"
+    }
+
+    public init(x: Double, y: Double, coordinateSpace: CoordinateSpace = .displayPoints) {
+        self.x = x
+        self.y = y
+        self.coordinateSpace = coordinateSpace
+    }
+}
+
+public struct NativeActionRequest: Codable, Sendable {
+    public let actionId: String
+    public let actionType: NativeActionType
+    public let targetApp: String
+    public let targetWindow: String
+    public let targetElement: String
+    public let coordinates: NativePoint?
+    public let inputText: String?
+    public let keyCode: Int?
+    public let modifiers: [String]
+    public let scrollDeltaY: Int?
+    public let evidenceId: String
+    public let confidence: Double
+    public let timestamp: String
+    public let requiresApproval: Bool
+    public let expectedResult: String
+
+    enum CodingKeys: String, CodingKey {
+        case coordinates, modifiers, confidence, timestamp
+        case actionId = "action_id"
+        case actionType = "action_type"
+        case targetApp = "target_app"
+        case targetWindow = "target_window"
+        case targetElement = "target_element"
+        case inputText = "input_text"
+        case keyCode = "key_code"
+        case scrollDeltaY = "scroll_delta_y"
+        case evidenceId = "evidence_id"
+        case requiresApproval = "requires_approval"
+        case expectedResult = "expected_result"
+    }
+
+    public init(
+        actionId: String = UUID().uuidString,
+        actionType: NativeActionType,
+        targetApp: String,
+        targetWindow: String = "",
+        targetElement: String = "",
+        coordinates: NativePoint? = nil,
+        inputText: String? = nil,
+        keyCode: Int? = nil,
+        modifiers: [String] = [],
+        scrollDeltaY: Int? = nil,
+        evidenceId: String,
+        confidence: Double,
+        timestamp: String = ISO8601DateFormatter().string(from: Date()),
+        requiresApproval: Bool = true,
+        expectedResult: String
+    ) {
+        self.actionId = actionId
+        self.actionType = actionType
+        self.targetApp = targetApp
+        self.targetWindow = targetWindow
+        self.targetElement = targetElement
+        self.coordinates = coordinates
+        self.inputText = inputText
+        self.keyCode = keyCode
+        self.modifiers = modifiers
+        self.scrollDeltaY = scrollDeltaY
+        self.evidenceId = evidenceId
+        self.confidence = confidence
+        self.timestamp = timestamp
+        self.requiresApproval = requiresApproval
+        self.expectedResult = expectedResult
     }
 }
 

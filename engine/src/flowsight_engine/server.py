@@ -12,14 +12,17 @@ import os
 import platform
 import resource
 import secrets
+import socket as stdlib_socket
 import sys
 import time
+from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 
 from pydantic import ValidationError
 
 from .agent import AgentStep, SupervisedAgentSession
+from .frame_store import FrameValidationError, TransientFrameStore
 from .grounding import build_guided_plan, ground_target
 from .ipc_schema import (
     MAX_IPC_MESSAGE_BYTES,
@@ -31,11 +34,36 @@ from .ipc_schema import (
     MessageType,
     PlanGuidancePayload,
 )
-from .planner import plan_sandbox_goal
+from .planner import plan_sandbox_goal_structured
 from .storage import TaskHistoryStore
 from .temporal import FrameSnapshot, TemporalTimeline
-from .tools import ToolExecutionError, ToolRegistry
+from .tools import ToolExecutionError, ToolRegistry, validate_sandbox_root
 from .vlm import OllamaLocalProvider
+
+MAX_JSON_DEPTH = 32
+_SENSITIVE_KEYS = {"auth_token", "image_base64", "password", "token", "secret"}
+
+
+def _json_depth(obj: object, current: int = 1) -> int:
+    if current > MAX_JSON_DEPTH:
+        return current
+    if isinstance(obj, dict):
+        return max((_json_depth(v, current + 1) for v in obj.values()), default=current)
+    if isinstance(obj, list):
+        return max((_json_depth(v, current + 1) for v in obj), default=current)
+    return current
+
+
+def redact_payload(obj: object) -> object:
+    """Redact sensitive tokens and raw image payloads before logging."""
+    if isinstance(obj, dict):
+        return {
+            k: ("[REDACTED]" if k in _SENSITIVE_KEYS else redact_payload(v))
+            for k, v in obj.items()
+        }
+    if isinstance(obj, list):
+        return [redact_payload(v) for v in obj]
+    return obj
 
 
 def current_rss_mb() -> float:
@@ -55,6 +83,8 @@ class FlowsightIPCServer:
         auth_token: str,
         max_message_bytes: int = MAX_IPC_MESSAGE_BYTES,
         db_path: Path | None = None,
+        approved_sandbox_roots: list[Path] | None = None,
+        bound_session_id: str | None = None,
     ) -> None:
         self.socket_path = socket_path
         self._auth_token = auth_token
@@ -65,12 +95,28 @@ class FlowsightIPCServer:
         self._sessions: dict[str, SupervisedAgentSession] = {}
         self._store = TaskHistoryStore(db_path or Path("/tmp/flowsight-history.sqlite"))
         self._timeline = TemporalTimeline()
+        self._frame_store = TransientFrameStore(ttl_seconds=30.0)
         self._vlm = OllamaLocalProvider()
+        self._approved_sandbox_roots = approved_sandbox_roots or [
+            Path("/tmp/flowsight-sandbox"),
+            Path("/tmp"),
+        ]
+        self._bound_session_id: str | None = bound_session_id
+        self._seen_request_ids: deque[str] = deque(maxlen=1024)
 
     async def start(self) -> None:
         self.socket_path.parent.mkdir(parents=True, exist_ok=True)
         if self.socket_path.exists():
-            self.socket_path.unlink()
+            # Probe before unlinking: never unlink a socket owned by a live engine
+            probe = stdlib_socket.socket(stdlib_socket.AF_UNIX, stdlib_socket.SOCK_STREAM)
+            try:
+                probe.settimeout(0.3)
+                probe.connect(str(self.socket_path))
+                raise RuntimeError(f"Active engine instance already owns socket: {self.socket_path}")
+            except OSError:
+                self.socket_path.unlink()
+            finally:
+                probe.close()
 
         self._server = await asyncio.start_unix_server(
             self._handle_client,
@@ -154,6 +200,14 @@ class FlowsightIPCServer:
                 error="invalid_json",
             )
 
+        if _json_depth(raw_obj) > MAX_JSON_DEPTH:
+            return IPCResponse(
+                request_id="unknown",
+                session_id="unknown",
+                status="error",
+                error="json_depth_exceeded",
+            )
+
         try:
             envelope = IPCEnvelope.model_validate(raw_obj)
         except ValidationError as exc:
@@ -181,6 +235,25 @@ class FlowsightIPCServer:
                 status="error",
                 error="unauthorized",
             )
+
+        if self._bound_session_id is None:
+            self._bound_session_id = envelope.session_id
+        elif envelope.session_id != self._bound_session_id:
+            return IPCResponse(
+                request_id=envelope.request_id,
+                session_id=envelope.session_id,
+                status="error",
+                error="session_mismatch",
+            )
+
+        if envelope.request_id in self._seen_request_ids:
+            return IPCResponse(
+                request_id=envelope.request_id,
+                session_id=envelope.session_id,
+                status="error",
+                error="duplicate_request_id",
+            )
+        self._seen_request_ids.append(envelope.request_id)
 
         return self._dispatch(envelope)
 
@@ -213,14 +286,23 @@ class FlowsightIPCServer:
             decoded_bytes = 0
             if frame.image_base64 is not None:
                 try:
-                    decoded = base64.b64decode(frame.image_base64, validate=True)
-                    decoded_bytes = len(decoded)
-                except (binascii.Error, ValueError):
+                    stored = self._frame_store.put(
+                        frame_id=frame.frame_id,
+                        app_name=frame.app_name,
+                        window_title=frame.window_title,
+                        pixel_width=frame.pixel_width,
+                        pixel_height=frame.pixel_height,
+                        display_scale=frame.display_scale,
+                        image_format=frame.image_format,
+                        image_base64=frame.image_base64,
+                    )
+                    decoded_bytes = len(stored.image_bytes)
+                except FrameValidationError as exc:
                     return IPCResponse(
                         request_id=envelope.request_id,
                         session_id=envelope.session_id,
                         status="error",
-                        error="invalid_image_base64",
+                        error=f"invalid_image_frame: {exc}",
                     )
 
             return IPCResponse(
@@ -285,9 +367,25 @@ class FlowsightIPCServer:
                     status="error",
                     error="missing_goal_or_sandbox_root",
                 )
-            sandbox_root = Path(sandbox_str)
+            try:
+                sandbox_root = validate_sandbox_root(Path(sandbox_str), self._approved_sandbox_roots)
+            except ToolExecutionError as exc:
+                return IPCResponse(
+                    request_id=envelope.request_id,
+                    session_id=envelope.session_id,
+                    status="error",
+                    error=str(exc),
+                )
             sandbox_root.mkdir(parents=True, exist_ok=True)
-            steps = plan_sandbox_goal(goal, sandbox_root)
+            plan_res = plan_sandbox_goal_structured(goal, sandbox_root)
+            if plan_res.status != "ready":
+                return IPCResponse(
+                    request_id=envelope.request_id,
+                    session_id=envelope.session_id,
+                    status="error",
+                    error=f"{plan_res.status}: {plan_res.message}",
+                )
+            steps = plan_res.steps
             registry = ToolRegistry(sandbox_root=sandbox_root)
             session = SupervisedAgentSession(goal=goal, registry=registry)
             try:
@@ -314,10 +412,13 @@ class FlowsightIPCServer:
         if envelope.message_type == MessageType.AGENT_PLAN:
             try:
                 goal = str(envelope.payload["goal"])
-                sandbox_root = Path(str(envelope.payload["sandbox_root"]))
+                sandbox_root = validate_sandbox_root(
+                    Path(str(envelope.payload["sandbox_root"])),
+                    self._approved_sandbox_roots,
+                )
                 raw_steps = envelope.payload["steps"]
                 steps = [AgentStep.model_validate(s) for s in raw_steps]
-            except (KeyError, ValidationError, TypeError) as exc:
+            except (KeyError, ValidationError, TypeError, ToolExecutionError) as exc:
                 return IPCResponse(
                     request_id=envelope.request_id,
                     session_id=envelope.session_id,
@@ -434,7 +535,10 @@ class FlowsightIPCServer:
         if envelope.message_type == MessageType.ASK_SCREEN:
             question = str(envelope.payload.get("question", "")).strip()
             app_name = str(envelope.payload.get("app_name", "Unknown"))
+            frame_id = envelope.payload.get("frame_id")
             ocr_texts = [str(t) for t in envelope.payload.get("ocr_texts", [])]
+            ax_labels = [str(a) for a in envelope.payload.get("ax_labels", [])]
+            image_b64 = envelope.payload.get("image_base64")
             if not question:
                 return IPCResponse(
                     request_id=envelope.request_id,
@@ -442,7 +546,23 @@ class FlowsightIPCServer:
                     status="error",
                     error="missing_question",
                 )
-            vlm_resp = self._vlm.ask_screen(question=question, app_name=app_name, ocr_texts=ocr_texts)
+            if not image_b64 and frame_id:
+                stored = self._frame_store.get(str(frame_id))
+                if stored is None:
+                    return IPCResponse(
+                        request_id=envelope.request_id,
+                        session_id=envelope.session_id,
+                        status="error",
+                        error="frame_expired_or_missing",
+                    )
+                image_b64 = stored.image_base64
+            vlm_resp = self._vlm.ask_screen(
+                question=question,
+                app_name=app_name,
+                ocr_texts=ocr_texts,
+                ax_labels=ax_labels,
+                image_base64=image_b64,
+            )
             return IPCResponse(
                 request_id=envelope.request_id,
                 session_id=envelope.session_id,
@@ -451,6 +571,9 @@ class FlowsightIPCServer:
                     "answer": vlm_resp.answer,
                     "provider": vlm_resp.provider,
                     "model": vlm_resp.model,
+                    "grounding_mode": vlm_resp.grounding_mode,
+                    "image_analyzed": vlm_resp.image_analyzed,
+                    "is_local": vlm_resp.is_local,
                     "uncertain": vlm_resp.uncertain,
                     "evidence_count": vlm_resp.evidence_count,
                 },

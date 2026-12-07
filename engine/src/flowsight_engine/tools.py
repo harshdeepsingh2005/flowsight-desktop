@@ -33,6 +33,15 @@ class ToolSpec:
     description: str
 
 
+def validate_sandbox_root(candidate_root: Path, approved_roots: list[Path]) -> Path:
+    """Ensure candidate_root is inside one of the server-approved sandbox roots."""
+    resolved = candidate_root.resolve()
+    for root in approved_roots:
+        if resolved.is_relative_to(root.resolve()):
+            return resolved
+    raise ToolExecutionError(f"Sandbox root not approved: {candidate_root}")
+
+
 def resolve_sandboxed_path(raw_path: str, sandbox_root: Path) -> Path:
     """Resolve a path strictly inside sandbox_root, blocking traversal and symlink escapes."""
     if not raw_path or "\x00" in raw_path:
@@ -41,6 +50,13 @@ def resolve_sandboxed_path(raw_path: str, sandbox_root: Path) -> Path:
     candidate = Path(raw_path)
     if not candidate.is_absolute():
         candidate = root / candidate
+    # Check intermediate symlink components before final resolution
+    cur = root
+    if candidate.is_relative_to(root):
+        for part in candidate.relative_to(root).parts:
+            cur = cur / part
+            if cur.is_symlink() and not cur.resolve().is_relative_to(root):
+                raise ToolExecutionError(f"Symlink escape blocked: {raw_path}")
     resolved = candidate.resolve()
     if not resolved.is_relative_to(root):
         raise ToolExecutionError(f"Path escapes sandbox root: {raw_path}")
@@ -186,18 +202,32 @@ class ToolRegistry:
     def _move_file(self, args: dict[str, Any]) -> dict[str, Any]:
         src = resolve_sandboxed_path(str(args["source"]), self.sandbox_root)
         dst = resolve_sandboxed_path(str(args["destination"]), self.sandbox_root)
+        overwrite = bool(args.get("overwrite", False))
         if not src.exists():
             raise ToolExecutionError(f"Source does not exist: {src.name}")
+        if dst.exists() and not overwrite:
+            raise ToolExecutionError(f"Destination already exists (no-clobber): {dst.name}")
         dst.parent.mkdir(parents=True, exist_ok=True)
+        # Revalidate immediately before filesystem write (TOCTOU mitigation)
+        src = resolve_sandboxed_path(str(args["source"]), self.sandbox_root)
+        dst = resolve_sandboxed_path(str(args["destination"]), self.sandbox_root)
         shutil.move(str(src), str(dst))
         return {"moved_from": str(src), "moved_to": str(dst)}
 
     def _rename_file(self, args: dict[str, Any]) -> dict[str, Any]:
         src = resolve_sandboxed_path(str(args["source"]), self.sandbox_root)
         dst = resolve_sandboxed_path(str(args["destination"]), self.sandbox_root)
+        overwrite = bool(args.get("overwrite", False))
         if not src.exists():
             raise ToolExecutionError(f"Source does not exist: {src.name}")
-        src.rename(dst)
+        if dst.exists() and not overwrite:
+            raise ToolExecutionError(f"Destination already exists (no-clobber): {dst.name}")
+        src = resolve_sandboxed_path(str(args["source"]), self.sandbox_root)
+        dst = resolve_sandboxed_path(str(args["destination"]), self.sandbox_root)
+        if overwrite:
+            src.replace(dst)
+        else:
+            src.rename(dst)
         return {"renamed_from": str(src), "renamed_to": str(dst)}
 
     def _delete_file(self, args: dict[str, Any]) -> dict[str, Any]:

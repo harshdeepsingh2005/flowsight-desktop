@@ -90,6 +90,7 @@ class GroundTargetPayload(BaseModel):
     query: str = Field(min_length=1, max_length=512)
     frame_id: str
     app_name: str
+    window_title: str = ""
     display_scale: float = Field(gt=0)
     display_origin_x: float = 0.0
     display_origin_y: float = 0.0
